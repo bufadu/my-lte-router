@@ -189,6 +189,9 @@ ip link
 > [!WARNING]
 > Changing the LAN address cuts your current session if you are connected through the LAN: reconnect to the new address.
 
+> [!CAUTION]
+> Never set a gateway (`network.lan.gateway`, the "IPv4 gateway" field in LuCI) on the LAN interface. It creates a default route pointing to the router itself (`default via 10.0.0.254 dev br-lan`) that takes precedence over the real uplinks and kills all IPv4 Internet access. Leave the LAN `dns` option empty as well.
+
 ### 3.2 Wi-Fi driver (Intel Wireless-AC 9560)
 
 The x86 images ship without the Intel Wi-Fi driver, its firmware, or hostapd:
@@ -401,6 +404,7 @@ uci set network.mobile464.proto='464xlat'
 uci set network.mobile464.tunlink='mobile'
 uci set network.mobile464.ip6prefix='64:ff9b::/96'
 uci set network.mobile464.metric='20'
+uci set network.mobile464.zone='wan'
 uci commit network
 zone=$(uci show firewall | grep "name='wan'" | cut -d. -f2)
 uci add_list firewall.$zone.network='mobile464'
@@ -411,12 +415,18 @@ uci commit firewall
 > [!WARNING]
 > netifd only loads protocol handlers when it starts. After installing `464xlat`, `service network reload` is **not** enough: `ifstatus mobile464` then shows `"proto": "none"` and the error `NO_DEVICE`. A full `/etc/init.d/network restart` fixes it (it briefly cuts all links).
 
+> [!IMPORTANT]
+> `option zone 'wan'` on the 464xlat interface is **mandatory**. After translation, IPv6 packets enter the router through `464-mobile464` and leave through `wwan0`: both devices belong to the `wan` zone, so the firewall sees *wan to wan* forwarding, which the zone's `forward='DROP'` policy blocks. The 464xlat script adds an ACCEPT rule for its translated traffic, but **only if it knows the zone**. Without it, IPv4 ping still works (thanks to the default *Allow-ICMPv6-Forward* rule) while every TCP connection hangs.
+
 ```sh
 ifstatus mobile464 | grep -e '"up"' -e '"proto"'
 ip a show dev 464-mobile464
+fw4 print | grep -i 464          # expect an "ip6 saddr ... accept" rule tagged ubus:mobile464
 ping -4 -c3 -I 464-mobile464 1.1.1.1
-ping -4 -c3 -I 464-mobile464 openwrt.org
+curl -4 -m 10 -s -o /dev/null -w '%{http_code}\n' http://openwrt.org   # expect 301
 ```
+
+Test with `curl` (TCP), not only with `ping`: ICMP can work while TCP is blocked.
 
 If `mobile464` stays *pending*, the CLAT is waiting for a plain IPv6 default route on its tunnel link. In that case set `sourcefilter='0'` on `mobile` (and on `wan6`, giving `mobile` a higher metric such as 1000 so the wired link stays preferred), then reload the network.
 
@@ -443,6 +453,9 @@ ifup mobile
 | `--stop-network` returns "No effect" | Nothing to stop; reset the modem: `uqmi -d /dev/cdc-wdm0 --set-device-operating-mode reset` |
 | "searching" / not registered | Signal, antenna on M, or SIM problem; check `AT+CSQ` and `AT+CPIN?` |
 | `mobile464`: proto none / `NO_DEVICE` | netifd not restarted after installing `464xlat` |
+| IPv4 ping works but TCP hangs (`curl -4` stuck on *Trying...*); `tcpdump` shows the translated IPv6 SYN on `464-mobile464` but nothing on `wwan0` | Missing `option zone 'wan'` on `mobile464`: the translated traffic is dropped as wan-to-wan forwarding. `uci set network.mobile464.zone='wan'`, commit, `ifup mobile464` |
+| No IPv4 at all; `ip route` shows `default via 10.0.0.254 dev br-lan` | A gateway was set on the LAN interface, creating a default route to the router itself: `uci delete network.lan.gateway`, commit, `service network reload` |
+| LAN client gets an IP but uses an unexpected DNS (e.g. `127.0.0.1`) | Not a router issue: a local resolver on the client (NextDNS, VPN, DNS filter) or manual DNS servers. Check with `ipconfig getpacket en0` (macOS): the router does push `router` and `domain_name_server` = 10.0.0.254 |
 | `ping -I wwan0`: Network unreachable | Source-specific routing: ping with `-I <IPv6 source address>` |
 | `nslookup` to the Orange DNS times out | Query left through `eth1`; use `dig -b <4G source address>` |
 
@@ -770,6 +783,7 @@ config interface 'mobile464'
         option tunlink 'mobile'
         option ip6prefix '64:ff9b::/96'
         option metric '20'
+        option zone 'wan'
 ```
 
 ### A.2 `/etc/config/wireless`
